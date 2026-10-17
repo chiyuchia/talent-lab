@@ -17,11 +17,11 @@ talent-lab 是简历分析与个人求职管理场景的桌面优先工作台，
 
 | 内容 | 事实来源 |
 |------|----------|
-| 颜色、终端和图表令牌 | `frontend/src/styles/index.css` |
-| Tailwind 映射、圆角、动画 | `frontend/tailwind.config.ts` |
-| 基础 UI 组件 | `frontend/src/components/ui/` |
-| 页面容器与导航布局 | `frontend/src/components/AppShell.tsx` |
-| UI 状态与主题切换 | `frontend/src/lib/ui-store.ts` |
+| 颜色、终端和图表令牌 | `src/styles/index.css` |
+| Tailwind 映射、圆角、动画 | `tailwind.config.ts` |
+| 基础 UI 组件 | `src/components/ui/` |
+| 页面容器与导航布局 | `src/components/AppShell.tsx` |
+| UI 状态与主题切换 | `src/lib/ui-store.ts` |
 
 样式使用 Tailwind 原子类；条件类统一通过 `cn()` 合并。组件变体优先使用 `class-variance-authority`。
 
@@ -109,7 +109,7 @@ talent-lab 是简历分析与个人求职管理场景的桌面优先工作台，
 
 ## 7. 基础组件
 
-新增界面必须优先使用 `frontend/src/components/ui/` 中的组件。
+新增界面必须优先使用 `src/components/ui/` 中的组件。
 
 ### Button
 

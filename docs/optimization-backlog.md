@@ -1,5 +1,7 @@
 # talent-lab 可优化项清单
 
+> 历史记录: 本文描述迁移前的实现与计划。2026-10-17 起项目采用 Next.js，全栈架构、命令及当前路径以 [development.md](development.md) 为准。
+
 > 调研日期：2026-08-12
 > 范围：`backend/`（Flask）、`frontend/`（React/Vite）、`deploy/` + 工程化配置
 > 说明：所有条目均已在代码中逐条核实，附文件与行号证据。优先级分高 / 中 / 低三档。

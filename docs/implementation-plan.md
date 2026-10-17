@@ -1,5 +1,7 @@
 # talent-lab 实施计划
 
+> 历史记录: 本文描述迁移前的实现与计划。2026-10-17 起项目采用 Next.js，全栈架构、命令及当前路径以 [development.md](development.md) 为准。
+
 > 本文保留首版实施规划与验收基线。项目当前能力与部署方式以 [README](../README.md)、[产品需求](prd.md) 和 [开发文档](development.md) 为准。
 
 ## 1. 项目目标与技术栈

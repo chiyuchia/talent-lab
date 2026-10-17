@@ -1,24 +1,20 @@
 services:
-  backend:
-    image: ${BACKEND_IMAGE:?Set BACKEND_IMAGE to an immutable GHCR image digest}
+  app:
+    image: ${APP_IMAGE:?Set APP_IMAGE to an immutable GHCR image digest}
     env_file:
       - ./.env.production
     environment:
-      DATABASE_URL: sqlite:////data/talent-lab.sqlite3
+      DATABASE_PATH: /data/talent-lab.sqlite3
       UPLOAD_DIR: /uploads
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
     volumes:
       - talent-lab-data:/data
       - talent-lab-uploads:/uploads
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8000:3000"
     healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - >-
-          from urllib.request import urlopen;
-          urlopen('http://127.0.0.1:8000/api/health', timeout=3).read()
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 6

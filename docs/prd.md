@@ -5,10 +5,10 @@
 talent-lab 将 PDF 简历解析、职位机会管理、AI 匹配分析和申请时间线集中到一个受访问密钥保护的工作台中，同时保留简历筛选、比较和可视化能力。
 
 ## 技术栈
-- 前端框架：Vite + TypeScript + React
+- 前端框架：Next.js App Router + TypeScript + React
 - 前端状态：TanStack Query + Zustand
 - 国际化：i18next（中文 / 英文）
-- 后端语言：Python + Flask
+- 后端语言：Node.js 24 + TypeScript (Next.js Route Handlers)
 - 数据存储：SQLite + SQLAlchemy
 - API 规范：RESTful + SSE
 

@@ -1,17 +1,16 @@
-# The backend Dockerfile needs only backend source files from the repository root.
-*
-!backend/
-!backend/**
-
-# Never copy local configuration, runtime data, or CI-created virtual environments.
-backend/.env
-backend/.env.*
-backend/.venv/
-backend/instance/
-
-# Tests and Python caches are not needed by the production image.
-backend/tests/
-backend/.pytest_cache/
-backend/.ruff_cache/
-backend/**/__pycache__/
-backend/**/*.py[cod]
+.git
+node_modules
+.next
+frontend
+backend
+.env
+.env.*
+data
+deploy
+tests
+artifacts
+.codex
+.agents
+.claude
+*.tsbuildinfo
+.DS_Store

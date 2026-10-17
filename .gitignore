@@ -191,3 +191,7 @@ artifacts/**/*.jpeg
 artifacts/**/*.webp
 
 .omo
+
+# Unified Next.js runtime
+/data/
+!.env.example

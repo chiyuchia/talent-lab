@@ -1,5 +1,7 @@
 # Talent Lab 焦茶暖木主题迁移计划
 
+> 历史记录: 本文描述迁移前的实现与计划。2026-10-17 起项目采用 Next.js，全栈架构、命令及当前路径以 [development.md](development.md) 为准。
+
 状态：可执行，等待 Anti-Gravity 实施。
 
 日期：2026-09-02。

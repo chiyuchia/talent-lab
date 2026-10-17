@@ -1,0 +1,152 @@
+name: Build Next.js application
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - .dockerignore
+      - .github/workflows/app-image.yml
+      - Makefile
+      - Dockerfile
+      - package*.json
+      - next.config.ts
+      - tsconfig.json
+      - eslint.config.mjs
+      - postcss.config.js
+      - tailwind.config.ts
+      - src/**
+      - public/**
+      - scripts/**
+      - tests/**
+      - deploy/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: app-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: chiyuchia/talent-lab
+
+jobs:
+  test-and-publish:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate application
+        run: |
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run check:badchars
+          npm run build
+          npm run test:smoke
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+
+      - name: Build and publish application image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-production:
+    if: github.ref == 'refs/heads/master'
+    needs: test-and-publish
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://talent-lab.440115.xyz
+    concurrency:
+      group: app-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.TALENT_LAB_VPS_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          [[ -n "$SSH_PRIVATE_KEY" ]] || { echo "Missing TALENT_LAB_VPS_SSH_KEY" >&2; exit 1; }
+          [[ -n "$SSH_KNOWN_HOSTS" ]] || { echo "Missing VPS_SSH_KNOWN_HOSTS" >&2; exit 1; }
+          [[ "$VPS_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "Invalid VPS_HOST" >&2; exit 1; }
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]] || { echo "Invalid VPS_PORT" >&2; exit 1; }
+
+          ssh_dir="$RUNNER_TEMP/talent-lab-ssh"
+          install -d -m 700 "$ssh_dir"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$ssh_dir/id_ed25519"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/id_ed25519" "$ssh_dir/known_hosts"
+          ssh-keygen -y -f "$ssh_dir/id_ed25519" > /dev/null
+          ssh-keygen -F "[$VPS_HOST]:$VPS_PORT" \
+            -f "$ssh_dir/known_hosts" > /dev/null
+
+      - name: Deploy image by digest
+        env:
+          IMAGE_DIGEST: ${{ needs.test-and-publish.outputs.digest }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid image digest" >&2; exit 1; }
+          [[ "$VPS_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "Invalid VPS_HOST" >&2; exit 1; }
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]] || { echo "Invalid VPS_PORT" >&2; exit 1; }
+          [[ "$VPS_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "Invalid VPS_USER" >&2; exit 1; }
+
+          image_ref="${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+          ssh_dir="$RUNNER_TEMP/talent-lab-ssh"
+          ssh \
+            -i "$ssh_dir/id_ed25519" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            -p "$VPS_PORT" \
+            "$VPS_USER@$VPS_HOST" \
+            "sudo -n /opt/talent-lab/deploy/deploy.sh '$image_ref'"

@@ -1,29 +1,28 @@
-.PHONY: dev backend-install backend-init backend-dev frontend-install frontend-dev backend-test check-badchars compose-up compose-down
+.PHONY: dev install build start test backend-test check-badchars check compose-up compose-down
+
+install:
+	npm ci
 
 dev:
-	$(MAKE) -j 2 backend-dev frontend-dev
+	npm run dev
 
-backend-install:
-	python3 -m venv backend/.venv
-	backend/.venv/bin/python -m pip install -r backend/requirements.txt
+build:
+	npm run build
 
-backend-init:
-	cd backend && .venv/bin/flask --app wsgi init-db
+start:
+	npm start
 
-backend-dev: backend-init
-	cd backend && .venv/bin/flask --app wsgi run --host 0.0.0.0 --port 8000 --debug
-
-frontend-install:
-	cd frontend && npm ci
-
-frontend-dev:
-	cd frontend && npm run dev
-
-backend-test:
-	cd backend && .venv/bin/pytest
+test backend-test:
+	npm test
 
 check-badchars:
-	python3 scripts/check_bad_chars.py
+	npm run check:badchars
+
+check:
+	npm run typecheck
+	npm run lint
+	npm test
+	$(MAKE) check-badchars
 
 compose-up:
 	docker compose --env-file deploy/.env.release -f deploy/docker-compose.yml up -d --no-build
