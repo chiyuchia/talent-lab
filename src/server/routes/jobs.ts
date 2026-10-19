@@ -7,8 +7,8 @@ import { createJob, deleteJob, listJobs, requireJob, updateJob } from '../servic
 export async function handleJobs(request: Request, segments: string[]): Promise<Response> {
   const method = request.method;
   if (!segments.length) {
-    if (method === 'GET') return ok({ items: listJobs(new URL(request.url).searchParams) });
-    if (method === 'POST') return ok(createJob(await jsonBody(request)), 201);
+    if (method === 'GET') return ok({ items: await listJobs(new URL(request.url).searchParams) });
+    if (method === 'POST') return ok(await createJob(await jsonBody(request)), 201);
     return methodNotAllowed();
   }
   if (segments.length === 1 && segments[0] === 'parse') {
@@ -22,15 +22,15 @@ export async function handleJobs(request: Request, segments: string[]): Promise<
   const id = /^\d+$/.test(segments[0] || '') ? Number(segments[0]) : NaN;
   if (Number.isSafeInteger(id) && id > 0) {
     if (segments.length === 1) {
-      if (method === 'GET') return ok(requireJob(id));
-      if (method === 'PATCH') return ok(updateJob(id, await jsonBody(request)));
-      if (method === 'DELETE') return ok(deleteJob(id));
+      if (method === 'GET') return ok(await requireJob(id));
+      if (method === 'PATCH') return ok(await updateJob(id, await jsonBody(request)));
+      if (method === 'DELETE') return ok(await deleteJob(id));
       return methodNotAllowed();
     }
     if (segments.length === 2 && segments[1] === 'events') {
-      requireJob(id);
-      if (method === 'GET') return ok({ items: listApplicationEvents(id) });
-      if (method === 'POST') return ok(createApplicationEvent(id, await jsonBody(request)), 201);
+      await requireJob(id);
+      if (method === 'GET') return ok({ items: await listApplicationEvents(id) });
+      if (method === 'POST') return ok(await createApplicationEvent(id, await jsonBody(request)), 201);
       return methodNotAllowed();
     }
   }

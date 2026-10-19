@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { candidateSummary } from "../candidates";
-import { insert, transaction } from "../db";
+import { batch, insertStatement } from "../db";
+import { D1RejectedError } from "../db-client";
 import { ApiError } from "../http";
 import { makeResumeStorage } from "./storage";
 
@@ -44,20 +45,28 @@ export async function uploadResumes(request: Request) {
     }
     validated.push({ name: file.name, bytes });
   }
-  const batch = randomUUID().replaceAll("-", ""), storage = makeResumeStorage();
+  const uploadId = randomUUID().replaceAll("-", ""), storage = makeResumeStorage();
   const saved: { name: string; reference: string }[] = [];
+  let attempted = false, persisted = false;
   try {
     for (const file of validated) {
       const filename = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-180) || "resume.pdf";
       saved.push({ name: file.name, reference: await storage.save(file.bytes, `${randomUUID()}-${filename}`) });
     }
-    const candidates = transaction(() => saved.map(file => insert("candidate", {
-      upload_batch_id: batch, original_filename: file.name, pdf_path: file.reference,
+    attempted = true;
+    const results = await batch(saved.map(file => insertStatement("candidate", {
+      upload_batch_id: uploadId, original_filename: file.name, pdf_path: file.reference,
       storage_backend: storage.backend, parse_status: "uploaded", status: "pending",
-    })).map(candidateSummary));
-    return { upload_id: batch, candidates };
+    })));
+    persisted = true;
+    const candidates = await Promise.all(results.map(result => candidateSummary(result.meta.last_row_id)));
+    return { upload_id: uploadId, candidates };
   } catch (error) {
-    await Promise.allSettled(saved.map(file => storage.delete(file.reference)));
+    if (!persisted && (!attempted || error instanceof D1RejectedError)) {
+      await Promise.allSettled(saved.map(file => storage.delete(file.reference)));
+    } else if (!persisted) {
+      console.warn("Upload commit outcome is unknown; retained resume files", { uploadId });
+    }
     throw error;
   }
 }

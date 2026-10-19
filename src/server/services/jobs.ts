@@ -1,9 +1,9 @@
 import type { JobOpportunity, SkillRequirement } from '../../types/job';
-import { all, get, insert, run, transaction, update } from '../db';
+import { all, batch, get, insertStatement, statement, updateStatement } from '../db';
 import { ApiError } from '../http';
 import { parseJson } from '../schema-columns';
 import { dateFields, datetimeFields, jsonArrayFields, numberFields, stringFields } from './job-fields';
-import { addStatusEvent } from './job-events';
+import { changedStatusEventStatement, initialStatusEventStatement } from './job-events';
 import { invalid } from './job-normalizers';
 import { buildJobValues } from './job-payload';
 
@@ -47,18 +47,18 @@ export function isoTimestamp(value: unknown): string | null {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : String(value);
 }
 
-export function getJob(id: number): JobRecord | undefined {
-  const row = get('SELECT * FROM job_description WHERE id = ?', id);
+export async function getJob(id: number): Promise<JobRecord | undefined> {
+  const row = await get('SELECT * FROM job_description WHERE id = ?', id);
   return row ? serializeJob(row) : undefined;
 }
 
-export function requireJob(id: number): JobRecord {
-  const job = getJob(id);
+export async function requireJob(id: number): Promise<JobRecord> {
+  const job = await getJob(id);
   if (!job) throw new ApiError('NOT_FOUND', '职位机会不存在。', 404);
   return job;
 }
 
-export function listJobs(params: URLSearchParams): JobRecord[] {
+export async function listJobs(params: URLSearchParams): Promise<JobRecord[]> {
   const clauses: string[] = [];
   const values: string[] = [];
   const status = (params.get('status') || '').trim();
@@ -66,44 +66,61 @@ export function listJobs(params: URLSearchParams): JobRecord[] {
   if (status) { clauses.push('application_status = ?'); values.push(status); }
   if (['true', '1'].includes((params.get('favorite') || '').toLowerCase())) clauses.push('is_favorite = 1');
   if (search) {
-    clauses.push('(title LIKE ? OR company_name LIKE ? OR summary LIKE ?)');
-    values.push(...Array<string>(3).fill(`%${search}%`));
+    clauses.push(`(instr(lower(COALESCE(title, '')), lower(?)) > 0
+      OR instr(lower(COALESCE(company_name, '')), lower(?)) > 0
+      OR instr(lower(COALESCE(summary, '')), lower(?)) > 0)`);
+    values.push(...Array<string>(3).fill(search));
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  return all(`SELECT * FROM job_description ${where} ORDER BY julianday(updated_at) DESC, id DESC`, ...values).map(serializeJob);
+  return (await all(`SELECT * FROM job_description ${where} ORDER BY julianday(updated_at) DESC, id DESC`, ...values)).map(serializeJob);
 }
 
-function validateSubmittedResume(value: unknown) {
-  if (value != null && !get('SELECT id FROM candidate WHERE id = ?', Number(value))) invalid('关联的简历版本不存在。');
+async function validateSubmittedResume(value: unknown) {
+  if (value != null && !await get('SELECT id FROM candidate WHERE id = ?', Number(value))) invalid('关联的简历版本不存在。');
 }
 
-export function createJob(payload: Record<string, unknown>): JobRecord {
+export async function createJob(payload: Record<string, unknown>): Promise<JobRecord> {
   const values = buildJobValues(payload);
-  validateSubmittedResume(values.submitted_resume_id);
-  return transaction(() => {
-    const id = insert('job_description', values);
-    addStatusEvent(id, String(values.application_status || 'saved'));
-    return requireJob(id);
-  });
+  await validateSubmittedResume(values.submitted_resume_id);
+  const results = await batch([
+    insertStatement('job_description', values),
+    initialStatusEventStatement(String(values.application_status || 'saved')),
+    statement(`SELECT j.* FROM job_description j JOIN application_event e ON e.job_id = j.id
+      WHERE e.id = last_insert_rowid()`),
+  ]);
+  return serializeJob(results[2].results[0]);
 }
 
-export function updateJob(id: number, payload: Record<string, unknown>): JobRecord {
-  const job = requireJob(id);
-  const values = buildJobValues(payload, job);
-  validateSubmittedResume(values.submitted_resume_id);
-  return transaction(() => {
-    update('job_description', id, values);
-    if (values.application_status !== job.application_status) addStatusEvent(id, String(values.application_status));
-    return requireJob(id);
-  });
+export async function updateJob(id: number, payload: Record<string, unknown>): Promise<JobRecord> {
+  let row = await get('SELECT * FROM job_description WHERE id = ?', id);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (!row) throw new ApiError('NOT_FOUND', '职位机会不存在。', 404);
+    const values = buildJobValues(payload, serializeJob(row));
+    await validateSubmittedResume(values.submitted_resume_id);
+    const version = typeof row.updated_at === 'string' ? row.updated_at : null;
+    const previousTime = Date.parse(isoTimestamp(version) || '');
+    values.updated_at = new Date(Math.max(Date.now(), (Number.isFinite(previousTime) ? previousTime : 0) + 1)).toISOString();
+    // Batch both mutations against the same version; retry against a fresh row on contention.
+    const change = updateStatement('job_description', id, values);
+    change.sql += ' AND updated_at IS ?';
+    change.params.push(version);
+    const results = await batch([
+      changedStatusEventStatement(id, String(values.application_status), version),
+      change,
+      statement('SELECT * FROM job_description WHERE id = ?', id),
+    ]);
+    row = results[2].results[0];
+    if (results[1].meta.changes) return serializeJob(row);
+  }
+  throw new ApiError('CONFLICT', '职位已被其他请求更新，请重试。', 409);
 }
 
-export function deleteJob(id: number) {
-  requireJob(id);
-  transaction(() => {
-    run('DELETE FROM application_event WHERE job_id = ?', id);
-    run('DELETE FROM score_result WHERE job_id = ?', id);
-    run('DELETE FROM job_description WHERE id = ?', id);
-  });
+export async function deleteJob(id: number) {
+  const results = await batch([
+    statement('DELETE FROM application_event WHERE job_id = ?', id),
+    statement('DELETE FROM score_result WHERE job_id = ?', id),
+    statement('DELETE FROM job_description WHERE id = ?', id),
+  ]);
+  if (!results[2].meta.changes) throw new ApiError('NOT_FOUND', '职位机会不存在。', 404);
   return { id, deleted: true };
 }

@@ -5,22 +5,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleUploads } from "../src/server/routes/uploads";
 import { candidateDetail } from "../src/server/candidates";
-import { all, closeDb, get, getDb, update } from "../src/server/db";
+import { all, get, update } from "../src/server/db";
+import { createTestDatabase } from "./helpers/d1";
 import { ApiError } from "../src/server/http";
 import { makeResumeStorage } from "../src/server/services/storage";
 import { extractPdfText } from "../src/server/services/pdf";
 
 const directory = mkdtempSync(join(tmpdir(), "talent-lab-uploads-"));
-process.env.DATABASE_PATH = join(directory, "test.sqlite3");
+const database = await createTestDatabase(directory);
 process.env.UPLOAD_DIR = join(directory, "uploads");
 process.env.AI_MODE = "mock";
 process.env.RESUME_STORAGE_BACKEND = "local";
-beforeEach(() => {
-  closeDb();
-  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${process.env.DATABASE_PATH}${suffix}`, { force: true });
+beforeEach(async () => {
+  await database.reset();
   rmSync(process.env.UPLOAD_DIR!, { recursive: true, force: true });
 });
-after(() => { closeDb(); rmSync(directory, { recursive: true, force: true }); });
+after(async () => { await database.dispose(); rmSync(directory, { recursive: true, force: true }); });
 
 function pdf(text: string): Uint8Array {
   const stream = `BT /F1 12 Tf 50 750 Td (${text.replace(/[()\\]/g, "\\$&")}) Tj ET`;
@@ -63,11 +63,21 @@ test("real PDF text extraction and upload SSE complete with persisted structured
   const frames = await events(uploaded.upload_id);
   for (const event of ["uploaded", "parsing", "extracting", "extract_chunk", "partial_result", "completed"]) assert.match(frames, new RegExp(`event: ${event}\\n`));
   assert.doesNotMatch(frames, /event: error/);
-  const candidate = candidateDetail(uploaded.candidates[0].id);
+  const payloads = frames.split("\n\n").filter(frame => frame.startsWith("event:")).map(frame => {
+    const [event, data] = frame.split("\n");
+    return { event: event.slice(7), data: JSON.parse(data.slice(6)) };
+  });
+  for (const status of ["uploaded", "parsing", "extracting", "completed"]) {
+    const payload = payloads.find(frame => frame.event === status)!.data;
+    assert.equal(payload.candidate.id, uploaded.candidates[0].id);
+    assert.equal(payload.candidate.parse_status, status);
+  }
+  assert.equal(payloads.find(frame => frame.event === "completed")!.data.candidate.profile.email, "ada@example.com");
+  const candidate = await candidateDetail(uploaded.candidates[0].id);
   assert.equal(candidate.parse_status, "completed");
   assert.equal(candidate.profile.email, "ada@example.com");
   assert.deepEqual(candidate.profile.skills, ["React", "TypeScript"]);
-  const row = get<{ pdf_path: string }>("SELECT pdf_path FROM candidate WHERE id = ?", candidate.id)!;
+  const row = (await get<{ pdf_path: string }>("SELECT pdf_path FROM candidate WHERE id = ?", candidate.id))!;
   assert.deepEqual(await makeResumeStorage().read(row.pdf_path), Buffer.from(fixture));
   const reconnect = await events(uploaded.upload_id);
   assert.match(reconnect, /event: completed/);
@@ -83,24 +93,24 @@ test("disconnect and concurrent reconnect share one parsing task", async () => {
   const [first, second] = await Promise.all([events(uploaded.upload_id), events(uploaded.upload_id)]);
   assert.match(first, /event: completed/);
   assert.match(second, /event: completed/);
-  assert.equal(all("SELECT * FROM resume_profile").length, 1);
+  assert.equal((await all("SELECT * FROM resume_profile")).length, 1);
 });
 
 test("parse failures are persisted, emitted and retryable", async () => {
   const uploaded = await upload(Buffer.from("%PDF-1.4\nbroken"));
   assert.match(await events(uploaded.upload_id), /event: error/);
-  assert.equal(candidateDetail(uploaded.candidates[0].id).parse_status, "failed");
+  assert.equal((await candidateDetail(uploaded.candidates[0].id)).parse_status, "failed");
   const reference = await makeResumeStorage().save(pdf("Recovered React"), "fixed.pdf");
-  update("candidate", uploaded.candidates[0].id, { pdf_path: reference });
+  await update("candidate", uploaded.candidates[0].id, { pdf_path: reference });
   assert.match(await events(uploaded.upload_id), /event: completed/);
-  assert.equal(candidateDetail(uploaded.candidates[0].id).error_message, null);
+  assert.equal((await candidateDetail(uploaded.candidates[0].id)).error_message, null);
   assert.match(await events("unknown"), /上传批次不存在/);
 });
 
 test("upload validation rejects empty, too many, disguised and oversized files before persistence", async () => {
   const rejected = async (req: Request, code: string) => {
     await assert.rejects(handleUploads(req, ["resumes"]), error => error instanceof ApiError && error.code === code);
-    assert.equal(all("SELECT * FROM candidate").length, 0);
+    assert.equal((await all("SELECT * FROM candidate")).length, 0);
   };
   await rejected(request([]), "NO_FILES");
   await rejected(request(Array.from({ length: 6 }, () => ({ bytes: pdf("resume") }))), "TOO_MANY_FILES");
@@ -119,15 +129,42 @@ test("upload validation rejects empty, too many, disguised and oversized files b
   } as RequestInit), "FILE_TOO_LARGE");
 });
 
-test("database failure rolls back uploaded objects", async () => {
-  getDb().exec("CREATE TRIGGER reject_candidate BEFORE INSERT ON candidate BEGIN SELECT RAISE(FAIL, 'injected failure'); END");
-  await assert.rejects(upload(), /injected failure/);
-  assert.equal(all("SELECT * FROM candidate").length, 0);
-  assert.deepEqual(readdirSync(process.env.UPLOAD_DIR!), []);
+test("database failure rolls back every uploaded row and object in the batch", async () => {
+  await database.db.prepare("CREATE TRIGGER reject_candidate BEFORE INSERT ON candidate WHEN NEW.original_filename = 'rejected.pdf' BEGIN SELECT RAISE(FAIL, 'injected failure'); END").run();
+  try {
+    await assert.rejects(handleUploads(request([
+      { bytes: pdf("First"), name: "accepted.pdf" }, { bytes: pdf("Second"), name: "rejected.pdf" },
+    ]), ["resumes"]), /D1/);
+    assert.equal((await all("SELECT * FROM candidate")).length, 0);
+    assert.deepEqual(readdirSync(process.env.UPLOAD_DIR!), []);
+  } finally { await database.db.prepare("DROP TRIGGER reject_candidate").run(); }
+});
+
+test("a lost response after a committed upload never deletes its referenced PDF", async () => {
+  const originalFetch = globalThis.fetch;
+  const replacement = mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const response = await originalFetch(input, init);
+    const body = typeof init?.body === "string" ? init.body : "";
+    const query = JSON.parse(body || "{}");
+    if (query.statements?.some((entry: { sql: string }) => entry.sql.startsWith('INSERT INTO "candidate"'))) {
+      throw new TypeError("injected lost D1 response");
+    }
+    return response;
+  });
+  try { await assert.rejects(upload(), /commit outcome is unknown/); }
+  finally { replacement.mock.restore(); }
+  const rows = await all<{ pdf_path: string }>("SELECT pdf_path FROM candidate");
+  assert.equal(rows.length, 1);
+  assert.deepEqual(await makeResumeStorage().read(rows[0].pdf_path), Buffer.from(pdf("Ada Lovelace React TypeScript ada@example.com")));
 });
 
 test("mock upload extraction never invokes remote AI", async () => {
-  const replacement = mock.method(globalThis, "fetch", () => { throw new Error("Unexpected network request"); });
+  const fetch = globalThis.fetch;
+  const replacement = mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url !== process.env.D1_GATEWAY_URL) throw new Error("Unexpected remote AI request");
+    return fetch(input, init);
+  });
   try { assert.match(await events((await upload()).upload_id), /event: completed/); }
   finally { replacement.mock.restore(); }
 });

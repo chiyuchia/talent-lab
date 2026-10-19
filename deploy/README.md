@@ -1,37 +1,64 @@
-# Next.js 部署与旧版本迁移
+# Next.js 与 D1 部署
 
 ## 运行方式
 
-仓库根 Dockerfile 构建 Next.js standalone，Node.js 24 容器提供页面与 API。Compose 将容器 3000 映射为宿主机 `127.0.0.1:8000`，使用原有 `talent-lab-data` / `talent-lab-uploads` 卷名。卷的实际名称还包含 Compose project 前缀，升级时必须保持原 project 名和部署目录。
+根 Dockerfile 构建 Next.js standalone，Node.js 24 容器提供页面与 API。业务数据通过独立 Worker gateway 存入 Cloudflare D1。开发使用 `talent-lab-dev`，生产使用 `talent-lab-prod`；先完成 [D1 资源与 secret 配置](../cloudflare/README.md)。
 
-应用使用 SQLite 和本地持久化目录，按单实例部署。旧 Cloudflare Pages 的静态构建不能继续托管本项目全栈服务；域名应代理至 Node 服务。API 和页面同源，不再设置 `VITE_API_BASE_URL` 或 `FRONTEND_ORIGIN`。
+Compose 将 3000 映射到宿主机 `127.0.0.1:8000`，保留 `talent-lab-data` / `talent-lab-uploads` 卷。`/data` 留存历史 SQLite 和备份，应用不再读取它作为业务库。卷名包含 Compose project 前缀，升级时保持原 project 名和部署目录。上传和 SSE 仍按单实例运行；本地 PDF 需要持久化 uploads 卷。
 
 ## 初次部署
 
 1. 在服务器准备 root 控制且普通用户不可写的 `/opt/talent-lab/deploy/`，放入 `docker-compose.yml`、`deploy.sh`。
-2. 将 `.env.production.example` 复制为 `.env.production`，权限设为 600。填写 `APP_ACCESS_KEY` 和至少 32 字符随机 `SESSION_SECRET`，HTTPS 开启 `SESSION_COOKIE_SECURE=true`。
-3. 使用 GHCR 登录拉取镜像，镜像格式为 `ghcr.io/chiyuchia/talent-lab@sha256:<digest>`。访问权限由服务器 Docker 凭据控制。
-4. 数据卷目录由容器内 node 用户 (UID/GID 1000) 写入；既有 root 文件需在备份后调整权限。
-5. 运行 `sudo /opt/talent-lab/deploy/deploy.sh 'ghcr.io/chiyuchia/talent-lab@sha256:<digest>'`。脚本在数据存在时创建一致性 SQLite 备份，启动新容器，健康检查触发幂等迁移，成功后保存 `.env.release`。
+2. 复制 `.env.production.example` 为 `.env.production`，权限设为 600。填写 `APP_ENV=production`、生产 `D1_GATEWAY_URL` / `D1_GATEWAY_TOKEN`、`APP_ACCESS_KEY` 和至少 32 字符随机 `SESSION_SECRET`。HTTPS 开启 `SESSION_COOKIE_SECURE=true`。
+3. 部署生产 Worker，确认其绑定 `talent-lab-prod`，使用与开发不同的 gateway secret。如果需要导入旧数据，先按下一节完成导入。
+4. 使用 GHCR 登录拉取不可变镜像 `ghcr.io/chiyuchia/talent-lab@sha256:<digest>`。数据卷目录由容器内 node 用户 (UID/GID 1000) 写入；既有 root 文件需备份后调整权限。
+5. 运行 `sudo /opt/talent-lab/deploy/deploy.sh 'ghcr.io/chiyuchia/talent-lab@sha256:<digest>'`。脚本使用新镜像执行 `node scripts/init-db.mjs --environment=production`，迁移成功后启动容器、等待健康检查并保存 `.env.release`。
 
-GitHub Actions `.github/workflows/app-image.yml` 在 main/master 的应用代码变化时校验、构建并发布不可变镜像；master 经 production environment 自动部署。SSH secrets 沿用 `TALENT_LAB_VPS_SSH_KEY`、`VPS_SSH_KNOWN_HOSTS`、`VPS_HOST`、`VPS_PORT`、`VPS_USER`。服务器脚本和环境文件必须先按本说明升级，再启用首次自动部署。
+GitHub Actions 验证应用和两种环境的 Worker 构建，发布 GHCR 镜像；master 经 production environment 部署 Node 服务。Worker 在首次部署或 gateway 代码变化时单独运行 `npm run d1:deploy:prod`。CI 不持有数据库凭据，不自动创建资源或发布 Worker。
 
-## 从旧服务迁移
+SSH secrets 沿用 `TALENT_LAB_VPS_SSH_KEY`、`VPS_SSH_KNOWN_HOSTS`、`VPS_HOST`、`VPS_PORT`、`VPS_USER`。服务器脚本与环境文件应在首次发布 D1 版本前更新。使用独立部署目录运行开发服务器时，开发 `.env` 必须设置 `APP_ENV=development`；现有 `deploy.sh` 专用于生产，不能拿它对开发库执行迁移。
 
-先在测试目录/独立卷演练，再操作生产数据。迁移代码不会自动更改线上域名或导入本地数据。
+## 从 SQLite 迁移
 
-1. 保留旧 Compose、镜像 digest、`.env.release` 和环境文件的副本，停止旧 `backend` 容器写入。保存 SQLite 文件和 uploads 卷的完整备份，包含存在的 WAL/SHM 文件；或使用 SQLite 一致性备份工具生成独立数据库文件。
-2. 保持原 Compose project 名，确认旧卷实际名称。新 Compose 继续挂载数据库到 `/data`、PDF 到 `/uploads`，数据库仍为 `/data/talent-lab.sqlite3`。如果旧文件名不同，调整 `DATABASE_PATH`。
-3. 在备份后让数据卷和上传卷归 UID/GID 1000 所有。例如将新镜像 digest 写入 `APP_IMAGE` 的临时 release 文件，执行 `docker compose --env-file <release文件> run --rm --no-deps --user root app chown -R 1000:1000 /data /uploads`。
-4. 配置新环境文件: `DATABASE_URL` 改为 `DATABASE_PATH`，`FLASK_SECRET_KEY` 改为新生成的 `SESSION_SECRET`；保留 AI 与 R2 配置，删除 Flask/跨域配置。旧 Cookie 不兼容，用户需重新登录。
-5. 停止并移除旧 backend 服务容器 (保留卷)，执行新部署脚本。新应用首次连接 SQLite 自动补列，保留所有业务 ID、评分、资料和事件。
-6. 将页面域名的所有路径代理到 `127.0.0.1:8000`，停止原 Cloudflare Pages 自动发布，按现有 DNS/证书配置切换域名来源。验证登录、旧 PDF、职位/评分和新上传，再恢复流量。
+先使用非业务数据演练。实际切换时停止旧服务写入，保留旧镜像 digest、Compose、环境文件、SQLite 一致性备份和 uploads 完整备份。业务数据不会自动上传到 Cloudflare。
 
-本地旧数据可以直接设置 `DATABASE_PATH=backend/instance/talent-lab.sqlite3`、`UPLOAD_DIR=backend/instance/uploads` 复用。也可先备份再复制到 `data/`。存储读取兼容旧 `instance/uploads/...` 和 `/app/instance/uploads/...` 引用，优先按当前上传目录定位同名文件；R2 对象引用不变。旧本地绝对路径在换机器复制后可能需要按目标目录修正，迁移前抽查旧 PDF。
+1. 停止旧容器，或使用 SQLite 在线备份工具取得一致性快照；直接复制正在写入的 SQLite 文件可能遗漏 WAL。原文件、WAL/SHM 与所有上传文件都保留，不清理卷。
+2. 使用只读导出脚本指定源文件和新输出文件:
 
-## 反向代理
+   ```bash
+   npm run db:export:sqlite -- --source=/path/talent-lab.sqlite3 --output=/path/talent-lab-export.sql
+   ```
 
-以已有 HTTPS server 块为例，使用应用的原始 Host，并对所有路径代理:
+3. 确认目标是新建的空生产 D1 数据库，核对 `cloudflare/wrangler.jsonc` 的 production ID，再显式导入:
+
+   ```bash
+   npx wrangler d1 execute talent-lab-prod --config cloudflare/wrangler.jsonc --env production --remote --file=/path/talent-lab-export.sql
+   ```
+
+4. 从仓库根目录显式加载生产配置运行 `node --env-file=deploy/.env.production --import tsx scripts/init-db.ts --environment=production`，或由部署脚本运行同一幂等迁移。根目录 `.env` 用于云端开发，不能用它初始化生产。迁移沿用旧表名、主键、JSON、评分和事件；新增字段和旧字段规范化仍由应用迁移处理。不要向有数据的目标库重复执行完整导入，也不要同时运行多个初始化任务。
+5. 保持原 Compose project 名与 uploads 卷。配置 `UPLOAD_DIR=/uploads`，保留 AI / R2 设置。替换旧 `DATABASE_PATH` / `DATABASE_URL` 为生产 D1 gateway 配置；旧 `.env` 不会被自动修改。
+6. 部署新应用，验证记录数量、登录、原 PDF、职位/评分和新上传，确认后恢复流量。旧 Cookie 不兼容时需重新登录。
+
+旧 `instance/uploads/...` 和 `/app/instance/uploads/...` 引用优先按当前上传目录定位文件，R2 对象引用不变。换机器后的旧绝对路径可能需修正，切换前抽查 PDF。数据库迁移不会搬动 PDF，开发和生产应使用独立上传目录或 R2 bucket。
+
+## 数据备份和回滚
+
+生产发布前记录 D1 Time Travel bookmark，并导出快照到独立存储:
+
+```bash
+npx wrangler d1 time-travel info talent-lab-prod --config cloudflare/wrangler.jsonc --env production
+npx wrangler d1 export talent-lab-prod --config cloudflare/wrangler.jsonc --env production --remote --output=/secure-backups/talent-lab-prod.sql
+```
+
+Time Travel 自动启用；免费计划可恢复最近 7 天，付费计划为 30 天。长期保留依赖单独导出和上传文件备份。[官方恢复说明](https://developers.cloudflare.com/d1/reference/time-travel/)
+
+新部署健康失败时脚本尝试恢复上个 Next.js 镜像。镜像回滚不会回退 D1 schema。需要恢复数据库时，先停止写入并核对保存的 bookmark，然后使用 `wrangler d1 time-travel restore` 显式指定 production 环境；该操作会覆盖目标库，恢复后验证数据再恢复服务。首次从 SQLite 切换需要回滚时，恢复旧镜像及旧配置，继续使用保留的 SQLite 快照，避免把新 D1 写入的数据遗漏。
+
+`/data` 的历史快照不再是新 D1 数据的备份。定期备份 uploads 或 R2 对象，并将 D1 导出保存在独立存储。不要使用 `docker compose down -v` 清理生产服务。
+
+## 反向代理和检查
+
+Next 页面和 `/api` 使用同一域名，所有路径代理到 Node 服务；旧 Cloudflare Pages 静态托管不适用。
 
 ```nginx
 client_max_body_size 50m;
@@ -47,15 +74,9 @@ location / {
 }
 ```
 
-浏览器写请求会检查 Origin 与 Host，反向代理须保留外部 Host。多份较长简历或慢 AI 服务可适当增加超时。
-
-## 检查与回滚
+浏览器写请求校验 Origin 与 Host，代理须保留外部 Host。SSE 关闭 buffering，长简历或慢 AI 可增加超时。
 
 ```bash
 curl --fail http://127.0.0.1:8000/api/health
 docker compose --env-file .env.release logs --tail=100 app
 ```
-
-新部署健康失败会尝试恢复上个 Next.js 镜像；脚本保留历史镜像。旧 Flask 首次切换的回滚需手工恢复旧 Compose、release、环境文件及迁移前数据库/PDF 快照。普通容器回滚不会回退数据库；若后续升级涉及不兼容 schema，也应先停服务并从备份恢复。
-
-`/data/backups/` 保存数据库快照，不包含本地 PDF 或 R2 对象。定期备份上传目录，并将备份复制到独立存储。不要使用 `docker compose down -v` 清理生产服务。

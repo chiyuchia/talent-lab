@@ -1,4 +1,7 @@
+import { databaseConfig } from './db-client';
+
 export function validateConfig() {
+  databaseConfig();
   if (process.env.NODE_ENV === "production") {
     for (const key of ["APP_ACCESS_KEY", "SESSION_SECRET"]) {
       const value = process.env[key];

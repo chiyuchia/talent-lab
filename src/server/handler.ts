@@ -1,6 +1,6 @@
 import { checkOrigin, handleAuth, requireAuth } from "./auth";
 import { validateConfig } from "./config";
-import { getDb } from "./db";
+import { get } from "./db";
 import { ApiError, failure, ok } from "./http";
 import { handleCandidates } from "./routes/candidates";
 import { handleJobs } from "./routes/jobs";
@@ -13,7 +13,9 @@ export async function handleApi(request: Request, path: string[]) {
     checkOrigin(request);
     const [resource, ...segments] = path;
     if (resource === "health" && !segments.length && request.method === "GET") {
-      getDb().prepare("SELECT 1").get();
+      if (!await get("SELECT id FROM talent_lab_migrations WHERE id = 1")) {
+        throw new Error("Database migrations have not been applied");
+      }
       return ok({ status: "ok" });
     }
     if (resource === "auth") return await handleAuth(request, segments);

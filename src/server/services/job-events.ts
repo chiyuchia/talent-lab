@@ -1,5 +1,5 @@
 import type { ApplicationEvent } from '../../types/job';
-import { all, get, insert, transaction, update } from '../db';
+import { all, batch, insertStatement, statement } from '../db';
 import { applicationStatuses } from './job-fields';
 import { cleanString, invalid, parseOptionalDatetime } from './job-normalizers';
 
@@ -23,31 +23,46 @@ function serializeEvent(row: Record<string, unknown>): ApplicationEvent {
   };
 }
 
-export function addStatusEvent(jobId: number, status: string, occurredAt?: string | null, notes = ''): ApplicationEvent {
-  if (!applicationStatuses.includes(status)) invalid('申请状态不合法。');
-  update('job_description', jobId, { application_status: status });
-  const id = insert('application_event', { job_id: jobId, event_type: 'status_change', status,
-    occurred_at: occurredAt || new Date().toISOString(), title: statusTitles[status], notes: cleanString(notes, 5000) });
-  return serializeEvent(get('SELECT * FROM application_event WHERE id = ?', id)!);
+export function initialStatusEventStatement(status: string) {
+  const now = new Date().toISOString();
+  return statement(`INSERT INTO application_event (job_id, event_type, occurred_at, status, title, notes, created_at)
+    VALUES (last_insert_rowid(), 'status_change', ?, ?, ?, '', ?)`, now, status, statusTitles[status], now);
 }
 
-export function listApplicationEvents(jobId: number): ApplicationEvent[] {
-  return all('SELECT * FROM application_event WHERE job_id = ? ORDER BY julianday(occurred_at) DESC, id DESC', jobId).map(serializeEvent);
+export function changedStatusEventStatement(jobId: number, status: string, updatedAt: string | null) {
+  const now = new Date().toISOString();
+  return statement(`INSERT INTO application_event (job_id, event_type, occurred_at, status, title, notes, created_at)
+    SELECT id, 'status_change', ?, ?, ?, '', ? FROM job_description
+    WHERE id = ? AND updated_at IS ? AND application_status IS NOT ?`,
+  now, status, statusTitles[status], now, jobId, updatedAt, status);
 }
 
-export function createApplicationEvent(jobId: number, payload: Record<string, unknown>): ApplicationEvent {
+function updateStatusStatement(jobId: number, status: string) {
+  const now = new Date().toISOString();
+  return statement(`UPDATE job_description SET application_status = ?, updated_at =
+    CASE WHEN julianday(updated_at) >= julianday(?)
+      THEN strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds') ELSE ? END WHERE id = ?`,
+  status, now, now, jobId);
+}
+
+export async function listApplicationEvents(jobId: number): Promise<ApplicationEvent[]> {
+  return (await all('SELECT * FROM application_event WHERE job_id = ? ORDER BY julianday(occurred_at) DESC, id DESC', jobId))
+    .map(serializeEvent);
+}
+
+export async function createApplicationEvent(jobId: number, payload: Record<string, unknown>): Promise<ApplicationEvent> {
   const eventType = cleanString(payload.type);
   if (eventType !== 'status_change' && !Object.hasOwn(eventTitles, eventType)) invalid('申请事件类型不合法。');
   const occurredAt = parseOptionalDatetime(payload.occurred_at, '事件时间');
   const status = cleanString(payload.status) || null;
   if (eventType === 'status_change' && !status) invalid('状态事件必须提供申请状态。');
   if (status && !applicationStatuses.includes(status)) invalid('申请状态不合法。');
-  return transaction(() => {
-    if (eventType === 'status_change') return addStatusEvent(jobId, status!, occurredAt, String(payload.notes || ''));
-    if (status) update('job_description', jobId, { application_status: status });
-    const id = insert('application_event', { job_id: jobId, event_type: eventType, status,
-      occurred_at: occurredAt || new Date().toISOString(), title: cleanString(payload.title || eventTitles[eventType], 200),
-      notes: cleanString(payload.notes, 5000) });
-    return serializeEvent(get('SELECT * FROM application_event WHERE id = ?', id)!);
-  });
+  const title = eventType === 'status_change' ? statusTitles[status!] : cleanString(payload.title || eventTitles[eventType], 200);
+  const results = await batch([
+    ...(status ? [updateStatusStatement(jobId, status)] : []),
+    insertStatement('application_event', { job_id: jobId, event_type: eventType, status,
+      occurred_at: occurredAt || new Date().toISOString(), title, notes: cleanString(payload.notes, 5000) }),
+    statement('SELECT * FROM application_event WHERE id = last_insert_rowid()'),
+  ]);
+  return serializeEvent(results.at(-1)!.results[0]);
 }

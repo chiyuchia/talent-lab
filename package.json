@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "next build && npm run build:db",
     "start": "next start",
     "typecheck": "next typegen && tsc --noEmit",
     "lint": "eslint . --max-warnings 0",
@@ -16,8 +16,13 @@
     "check:badchars": "node scripts/check-bad-chars.mjs",
     "check:theme": "node scripts/check-theme-contrast.mjs",
     "db:init": "node --env-file-if-exists=.env --import tsx scripts/init-db.ts",
-    "db:backup": "node --env-file-if-exists=.env scripts/backup-db.mjs",
-    "test:smoke": "node scripts/smoke-standalone.mjs"
+    "test:smoke": "node --import tsx scripts/smoke-standalone.mjs",
+    "build:db": "node scripts/build-db.mjs",
+    "db:backup:sqlite": "node --env-file-if-exists=.env scripts/backup-db.mjs",
+    "db:export:sqlite": "node --import tsx scripts/export-sqlite.ts",
+    "d1:dev": "wrangler dev --config cloudflare/wrangler.jsonc --env development",
+    "d1:deploy:dev": "wrangler deploy --config cloudflare/wrangler.jsonc --env development",
+    "d1:deploy:prod": "wrangler deploy --config cloudflare/wrangler.jsonc --env production"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.0.0",
@@ -37,17 +42,20 @@
     "zustand": "^4.5.4"
   },
   "devDependencies": {
+    "@eslint/js": "^9.0.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "autoprefixer": "^10.4.19",
+    "esbuild": "^0.28.2",
     "eslint": "^9.0.0",
-    "@eslint/js": "^9.0.0",
-    "typescript-eslint": "^8.0.0",
     "eslint-plugin-react-hooks": "^5.2.0",
+    "miniflare": "^5.20261012.1-beta",
     "postcss": "^8.4.40",
     "tailwindcss": "^3.4.7",
     "tsx": "^4.0.0",
-    "typescript": "^5.5.4"
+    "typescript": "^5.5.4",
+    "typescript-eslint": "^8.0.0",
+    "wrangler": "^4.151.1"
   }
 }

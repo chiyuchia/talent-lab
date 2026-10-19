@@ -4,7 +4,6 @@ services:
     env_file:
       - ./.env.production
     environment:
-      DATABASE_PATH: /data/talent-lab.sqlite3
       UPLOAD_DIR: /uploads
       PORT: 3000
       HOSTNAME: 0.0.0.0

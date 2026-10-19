@@ -34,13 +34,14 @@ printf 'APP_IMAGE=%s\n' "$image_ref" > "$release_temp"
 chmod 600 "$release_temp"
 compose "$release_temp" config -q
 compose "$release_temp" pull app
-# Uses the new Node image to make a consistent SQLite backup before schema migration.
-compose "$release_temp" run --rm --no-deps app node scripts/backup-db.mjs
+# D1 Time Travel/export handles database recovery; preserve the historical /data volume.
+# A wrong gateway environment fails before any migration query can execute.
+compose "$release_temp" run --rm --no-deps app node scripts/init-db.mjs --environment=production
 if ! compose "$release_temp" up -d --no-build --wait --wait-timeout "$HEALTH_TIMEOUT" app; then
   if [[ -f "$RELEASE_ENV_FILE" ]]; then
     compose "$RELEASE_ENV_FILE" up -d --no-build --wait --wait-timeout "$HEALTH_TIMEOUT" app || true
   fi
-  fail 'The new application did not become healthy; inspect logs and the database backup'
+  fail 'The new application did not become healthy; inspect logs and the D1 recovery bookmark'
 fi
 mv "$release_temp" "$RELEASE_ENV_FILE"
 release_temp=""

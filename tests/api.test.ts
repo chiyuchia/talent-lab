@@ -5,10 +5,11 @@ import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { handleApi } from '../src/server/handler';
-import { closeDb, get, insert, update } from '../src/server/db';
+import { get, insert, update } from '../src/server/db';
+import { createTestDatabase } from './helpers/d1';
 
 const directory = mkdtempSync(join(tmpdir(), 'talent-lab-api-'));
-process.env.DATABASE_PATH = join(directory, 'test.sqlite3');
+const database = await createTestDatabase(directory);
 process.env.UPLOAD_DIR = join(directory, 'uploads');
 process.env.APP_ACCESS_KEY = 'test-access-key';
 process.env.SESSION_SECRET = 'test-session-secret-at-least-32-characters';
@@ -25,12 +26,11 @@ async function request(path: string, method = 'GET', body?: unknown, authorized 
 }
 
 beforeEach(async () => {
-  closeDb();
-  for (const suffix of ['', '-wal', '-shm']) rmSync(`${process.env.DATABASE_PATH}${suffix}`, { force: true });
+  await database.reset();
   const login = await request('auth/login', 'POST', { access_key: 'test-access-key' }, false);
   cookie = login.response.headers.get('set-cookie')!.split(';')[0];
 });
-after(() => { closeDb(); rmSync(directory, { recursive: true, force: true }); });
+after(async () => { await database.dispose(); rmSync(directory, { recursive: true, force: true }); });
 
 function candidate() {
   return insert('candidate', { upload_batch_id: 'batch', original_filename: 'resume.pdf', pdf_path: 'not-created.pdf',
@@ -56,7 +56,7 @@ test('health, authentication, signed cookie, logout and origin rejection', async
 });
 
 test('candidate profile, rich search, skill filters, paging, status and comparison', async () => {
-  const first = candidate(), second = candidate();
+  const first = await candidate(), second = await candidate();
   const profile = await request(`candidates/${first}/profile`, 'PATCH', {
     name: 'Ada', phone: '12345', email: 'ada@example.test', city: 'London', skills: ['TypeScript', 'React'],
     education: [{ school: 'Cambridge' }], work_experience: [{ company: 'Acme', period: '2020-2025' }],
@@ -77,7 +77,7 @@ test('candidate profile, rich search, skill filters, paging, status and comparis
 });
 
 test('scoring upserts, job requirements, linked resume protection and cascade deletion', async () => {
-  const id = candidate();
+  const id = await candidate();
   await request(`candidates/${id}/profile`, 'PATCH', { name: 'Ada', skills: ['TypeScript'],
     education: [{ degree: 'bachelor' }], work_experience: [{ period: '2020-2025' }] });
   const job = (await request('jobs', 'POST', { company_name: 'Acme', title: 'Engineer', raw_jd: 'TypeScript engineer',
@@ -124,7 +124,7 @@ test('expired or malformed signed sessions are rejected and logout is idempotent
 });
 
 test('rejects malformed JSON, oversized JSON, invalid IDs and normalized duplicate comparisons', async () => {
-  const id = candidate();
+  const id = await candidate();
   for (const value of [true, [id], { value: id }, '0x1', '1e0']) {
     assert.equal((await request('scores', 'POST', { candidate_id: value, job_id: id })).status, 400);
     assert.equal((await request('candidates/compare', 'POST', { candidate_ids: [id, value] })).status, 400);
@@ -148,14 +148,14 @@ test('rejects malformed JSON, oversized JSON, invalid IDs and normalized duplica
 });
 
 test('candidate search and sorting preserve legacy timestamps, best-score ranking and pagination', async () => {
-  const first = candidate(), second = candidate(), third = candidate();
+  const first = await candidate(), second = await candidate(), third = await candidate();
   await request(`candidates/${first}/profile`, 'PATCH', { name: 'Ada', phone: '12345', skills: ['React', 'TypeScript'],
     education: [{ school: '清华大学', major: 'Computer Science' }], projects: [{ title: 'Compiler' }] });
   await request(`candidates/${second}/profile`, 'PATCH', { name: 'Grace', skills: ['React', 'Python'], city: 'New York',
     education: [{ school: 'Yale', major: 'Mathematics' }] });
-  update('candidate', first, { created_at: '2026-10-17 10:00:00', raw_text: 'distributed systems' });
-  update('candidate', second, { created_at: '2026-10-17T10:00:00.500Z' });
-  update('candidate', third, { created_at: '2026-10-16 00:00:00', status: 'hired' });
+  await update('candidate', first, { created_at: '2026-10-17 10:00:00', raw_text: 'distributed systems' });
+  await update('candidate', second, { created_at: '2026-10-17T10:00:00.500Z' });
+  await update('candidate', third, { created_at: '2026-10-16 00:00:00', status: 'hired' });
   const list = (path: string) => request(`candidates?${path}`);
   assert.deepEqual((await list('sort=-uploaded_at')).body.data.items.map((item: {id: number}) => item.id), [second, first, third]);
   assert.deepEqual((await list('q=React%20清华')).body.data.items.map((item: {id: number}) => item.id), [first]);
@@ -172,13 +172,13 @@ test('candidate search and sorting preserve legacy timestamps, best-score rankin
   assert.equal((await list('page_size=999')).body.data.page_size, 100);
   const job = (await request('jobs', 'POST', { title: 'Engineer', description: 'React', required_skills: ['React'] })).body.data;
   const values = { job_id: job.id, skill_score: 80, experience_score: 80, education_score: 80, ai_comment: 'test' };
-  insert('score_result', { ...values, candidate_id: first, total_score: 60 });
-  insert('score_result', { ...values, candidate_id: second, total_score: 90 });
+  await insert('score_result', { ...values, candidate_id: first, total_score: 60 });
+  await insert('score_result', { ...values, candidate_id: second, total_score: 90 });
   assert.deepEqual((await list('sort=-score')).body.data.items.map((item: {id: number}) => item.id), [second, first, third]);
 });
 
 test('score batches filter both IDs, deduplicate jobs and reject missing references atomically', async () => {
-  const first = candidate(), second = candidate();
+  const first = await candidate(), second = await candidate();
   await request(`candidates/${first}/profile`, 'PATCH', { skills: ['React', 'TypeScript'] });
   await request(`candidates/${second}/profile`, 'PATCH', { skills: ['Python'] });
   const job = (await request('jobs', 'POST', { company_name: 'Acme', title: 'Frontend', raw_jd: 'React',
@@ -198,15 +198,18 @@ test('score batches filter both IDs, deduplicate jobs and reject missing referen
   assert.equal((await request('scores')).body.data.items.length, 2);
   assert.equal((await request('scores', 'POST', { candidate_id: 999, job_id: job.id })).status, 404);
   assert.equal((await request('scores', 'POST', { candidate_id: first, job_ids: [true] })).status, 400);
+  const tooMany = await request('scores', 'POST', { candidate_id: first, job_ids: Array.from({ length: 51 }, (_, index) => index + 1) });
+  assert.equal(tooMany.status, 400);
+  assert.equal(tooMany.body.error.code, 'TOO_MANY_JOBS');
 });
 
 test('score ordering treats old SQLite datetimes and ISO datetimes as the same time format', async () => {
-  const id = candidate();
+  const id = await candidate();
   const olderJob = (await request('jobs', 'POST', { title: 'Older', description: 'Role' })).body.data;
   const newerJob = (await request('jobs', 'POST', { title: 'Newer', description: 'Role' })).body.data;
   const values = { candidate_id: id, skill_score: 70, experience_score: 70, education_score: 70, ai_comment: 'test' };
-  const older = insert('score_result', { ...values, job_id: olderJob.id, total_score: 95, updated_at: '2099-08-20T10:00:00.000Z' });
-  const newer = insert('score_result', { ...values, job_id: newerJob.id, total_score: 70, updated_at: '2099-08-20 15:00:00' });
+  const older = await insert('score_result', { ...values, job_id: olderJob.id, total_score: 95, updated_at: '2099-08-20T10:00:00.000Z' });
+  const newer = await insert('score_result', { ...values, job_id: newerJob.id, total_score: 70, updated_at: '2099-08-20 15:00:00' });
   assert.deepEqual((await request('scores')).body.data.items.map((item: {id: number}) => item.id), [newer, older]);
   const detail = (await request(`candidates/${id}`)).body.data;
   assert.deepEqual(detail.scores.map((item: {id: number}) => item.id), [newer, older]);
@@ -218,8 +221,8 @@ test('PDF download stays authenticated and candidate deletion removes its file, 
   const pdfPath = join(process.env.UPLOAD_DIR!, 'stored-resume.pdf');
   const pdf = Buffer.from('%PDF-1.4\n% test\n');
   writeFileSync(pdfPath, pdf);
-  const id = candidate();
-  update('candidate', id, { pdf_path: pdfPath, original_filename: '中文简历.pdf' });
+  const id = await candidate();
+  await update('candidate', id, { pdf_path: pdfPath, original_filename: '中文简历.pdf' });
   await request(`candidates/${id}/profile`, 'PATCH', { name: 'Ada', skills: ['React'] });
   const job = (await request('jobs', 'POST', { title: 'Role', description: 'React' })).body.data;
   await request('scores', 'POST', { candidate_id: id, job_id: job.id });
@@ -229,14 +232,47 @@ test('PDF download stays authenticated and candidate deletion removes its file, 
   assert.equal(response.headers.get('Content-Type'), 'application/pdf');
   assert.match(response.headers.get('Content-Disposition')!, /filename\*=UTF-8''/);
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), pdf);
-  update('candidate', id, { parse_status: 'parsing' });
+  await update('candidate', id, { parse_status: 'parsing' });
   assert.equal((await request(`candidates/${id}`, 'DELETE')).body.error.code, 'RESUME_BUSY');
   assert.ok(existsSync(pdfPath));
-  update('candidate', id, { parse_status: 'completed' });
+  await update('candidate', id, { parse_status: 'completed' });
   assert.equal((await request(`candidates/${id}`, 'DELETE')).status, 200);
   assert.equal(existsSync(pdfPath), false);
-  assert.equal(get('SELECT COUNT(*) AS count FROM resume_profile')?.count, 0);
-  assert.equal(get('SELECT COUNT(*) AS count FROM score_result')?.count, 0);
-  const missingId = candidate();
+  assert.equal((await get('SELECT COUNT(*) AS count FROM resume_profile'))?.count, 0);
+  assert.equal((await get('SELECT COUNT(*) AS count FROM score_result'))?.count, 0);
+  const missingId = await candidate();
   assert.equal((await request(`candidates/${missingId}/pdf`)).body.error.code, 'PDF_NOT_FOUND');
+});
+
+test('concurrent profile and score writes keep one row for each candidate relationship', async () => {
+  const id = await candidate();
+  const profiles = await Promise.all(['Ada', 'Grace'].map(name => request(`candidates/${id}/profile`, 'PATCH', {
+    name, skills: ['TypeScript'],
+  })));
+  assert.ok(profiles.every(response => response.status === 200));
+  assert.equal((await get('SELECT COUNT(*) AS count FROM resume_profile WHERE candidate_id = ?', id))?.count, 1);
+  const job = (await request('jobs', 'POST', { company_name: 'Acme', title: 'Engineer', raw_jd: 'TypeScript', required_skills: ['TypeScript'] })).body.data;
+  const scores = await Promise.all(Array.from({ length: 2 }, () => request('scores', 'POST', { candidate_id: id, job_id: job.id })));
+  assert.ok(scores.every(response => response.status === 201));
+  assert.equal(scores[0].body.data.items[0].id, scores[1].body.data.items[0].id);
+  assert.equal((await get('SELECT COUNT(*) AS count FROM score_result WHERE candidate_id = ? AND job_id = ?', id, job.id))?.count, 1);
+});
+
+test('failed candidate deletion rolls back related records and retains the original PDF', async () => {
+  mkdirSync(process.env.UPLOAD_DIR!, { recursive: true });
+  const pdfPath = join(process.env.UPLOAD_DIR!, 'protected.pdf');
+  writeFileSync(pdfPath, '%PDF-1.4\n');
+  const id = await candidate();
+  await update('candidate', id, { pdf_path: pdfPath });
+  await request(`candidates/${id}/profile`, 'PATCH', { name: 'Ada' });
+  const job = (await request('jobs', 'POST', { company_name: 'Acme', title: 'Engineer', raw_jd: 'TypeScript' })).body.data;
+  await request('scores', 'POST', { candidate_id: id, job_id: job.id });
+  await database.db.prepare("CREATE TRIGGER reject_candidate_delete BEFORE DELETE ON candidate BEGIN SELECT RAISE(FAIL, 'injected delete failure'); END").run();
+  try {
+    assert.equal((await request(`candidates/${id}`, 'DELETE')).status, 500);
+    assert.ok(existsSync(pdfPath));
+    assert.equal((await get('SELECT COUNT(*) AS count FROM candidate WHERE id = ?', id))?.count, 1);
+    assert.equal((await get('SELECT COUNT(*) AS count FROM resume_profile WHERE candidate_id = ?', id))?.count, 1);
+    assert.equal((await get('SELECT COUNT(*) AS count FROM score_result WHERE candidate_id = ?', id))?.count, 1);
+  } finally { await database.db.prepare('DROP TRIGGER reject_candidate_delete').run(); }
 });

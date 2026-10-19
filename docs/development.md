@@ -2,18 +2,18 @@
 
 ## 1. 架构
 
-项目使用 Next.js App Router，页面与 API 由同一 Node.js 24 进程提供。SQLite 使用 Node 内置 `node:sqlite`，不依赖 Python、ORM 服务或额外数据库进程。生产打包为 standalone Docker 镜像。
+项目使用 Next.js App Router，页面与 API 由同一 Node.js 24 进程提供。业务数据存储在 Cloudflare D1，由私有密钥保护的 Worker gateway 执行 SQL；Node 端使用异步数据库适配层。生产打包为 standalone Docker 镜像。
 
 ```text
 Browser -> Next.js :3000
              |-- App Router + React + TanStack Query + Zustand
              `-- /api/[...path] -> auth -> routes -> services
-                                           |-- SQLite
+                                           |-- Worker gateway -> D1 (development / production)
                                            |-- PDF extraction -> AI -> profile / scores
                                            `-- local uploads / private R2
 ```
 
-Node 的 SQLite API 为同步接口，适合当前单实例工作区。部署要求持久化磁盘；多副本、Edge Runtime 和临时文件系统不是当前支持的部署目标。
+开发、生产分别绑定独立 D1 数据库和 Worker。数据库请求附带 `APP_ENV`，gateway 在执行前验证环境；密钥仅保留于 Node 服务和 Worker secret。文件上传和 SSE 批次仍依赖 Node 进程，本地 PDF 模式仍需持久化磁盘，当前继续按单实例部署。
 
 ## 2. 模块职责
 
@@ -23,31 +23,38 @@ Node 的 SQLite API 为同步接口，适合当前单实例工作区。部署要
 | `src/app/api/[...path]/route.ts` | Node Route Handler，保持原 REST API 契约 |
 | `src/server/handler.ts` | 统一配置校验、Origin 检查、认证分发和异常响应 |
 | `src/server/auth.ts` | 访问密钥恒定时间比较、12 小时 HMAC Cookie |
-| `src/server/db.ts`, `schema*.ts` | SQLite 连接、事务、字段兼容与幂等迁移 |
+| `src/server/db.ts`, `schema*.ts` | D1 异步访问、原子批处理、字段兼容与幂等迁移 |
 | `src/server/routes/` | 参数解析和业务响应 |
 | `src/server/services/` | 职位校验、事件、AI、PDF、存储和搜索 |
 | `src/server/candidates.ts` | 候选人、资料和评分序列化 |
 | `src/views/`, `src/components/` | 既有界面与交互组件 |
 | `src/lib/api.ts` | 同源 API 客户端与错误归一化 |
 | `src/types/` | 前后端共用的 API 类型 |
-| `scripts/` | Node 数据库初始化、备份和字符检查 |
-| `tests/` | Node test runner + tsx，临时 SQLite 和 mock AI |
+| `cloudflare/` | D1 gateway、请求边界、开发与生产绑定配置 |
+| `scripts/` | D1 初始化、旧 SQLite 导出和字符检查 |
+| `tests/` | Node test runner + tsx，临时 D1 模拟数据库和 mock AI |
 
 ## 3. 本地开发
 
+已有云端开发配置保存在根目录 `.env`。以下通过 `.env.local` 切换到本地 D1 模拟器，保留云端配置:
+
 ```bash
 npm ci
-cp .env.example .env
+[ -f .env.local ] || cp .env.example .env.local
+[ -f cloudflare/.dev.vars.development ] || cp cloudflare/.dev.vars.example cloudflare/.dev.vars.development
+npm run d1:dev
+# 第二个终端:
+node --env-file=.env.local --import tsx scripts/init-db.ts --environment=development
 npm run dev
 ```
 
-访问 http://localhost:3000。所有命令从项目根目录执行。默认数据位于 `data/`，配置项见 README 环境变量表。Next 自动读取 `.env`；数据库脚本使用 Node `--env-file-if-exists`。
+访问 http://localhost:3000。所有命令从项目根目录执行。本地 D1 状态位于 `cloudflare/.wrangler/`，PDF 位于 `data/uploads`，配置项见 README 环境变量表。确认 `.env.local` 使用本机 gateway URL、`AI_MODE=mock`，token 与 `.dev.vars.development` 一致。Next 优先读取 `.env.local`；数据库脚本通过 `--env-file` 显式选择同一配置。
 
-`npm run build && npm start` 验证正式构建；`npm run db:init` 初始化或升级 SQLite；`npm run db:backup` 使用 SQLite 在线备份 API 创建一致性快照。第一次连接自动运行迁移。
+`npm run build && npm start` 验证正式构建；所选配置必须包含 `APP_ENV=development`，即使 `NODE_ENV=production` 也可连接开发环境。恢复云端开发时移走 `.env.local` 并重启应用，使用根目录 `.env`；云端初始化执行 `node --env-file=.env --import tsx scripts/init-db.ts --environment=development`，无需本地 gateway。生产使用 `deploy/.env.production`，具体命令和资源绑定见 [D1 配置](../cloudflare/README.md)。
 
 ## 4. 数据与兼容
 
-继续使用旧数据库的 `candidate`、`resume_profile`、`job_description`、`application_event`、`score_result` 表，保留主键、关联和 JSON 文本字段。新连接启用外键、WAL 和 busy timeout。
+继续使用旧数据库的 `candidate`、`resume_profile`、`job_description`、`application_event`、`score_result` 表，保留主键、关联和 JSON 文本字段。D1 保持外键约束；应用不再管理本地 WAL 或数据库文件。跨语句原子修改使用 D1 `batch()`，异步函数不能用旧 SQLite 回调事务方式实现。
 
 - `candidate.pdf_path` 与 `storage_backend` 标记每份简历所在后端，切换默认存储不改变既有文件归属。
 - `resume_profile` 存储基本信息、教育、经历、技能、项目。
@@ -59,7 +66,7 @@ npm run dev
 - 增量迁移补列并规范旧技能和 employment_type，重复执行不改变业务 ID。
 - 新会话使用独立 Cookie，旧登录态在迁移后需要重新建立。
 
-切换已有数据前先备份。将 `DATABASE_PATH` 指向旧 SQLite 文件，`UPLOAD_DIR` 指向旧 uploads 目录即可复用；生产迁移步骤和路径兼容说明见部署文档。程序不会主动读取旧 `.env`。
+切换已有数据前先停止写入并备份。使用 `npm run db:export:sqlite -- --source=/path/old.sqlite3 --output=/path/export.sql` 导出旧库，再显式选择 D1 目标库导入并运行幂等迁移。`UPLOAD_DIR` 继续指向旧 uploads 目录；生产迁移步骤和路径兼容说明见部署文档。程序不会自动读取旧 Flask 的 `backend/.env`；Next 仍读取根目录的环境配置，`DATABASE_PATH` 已不再用于应用连接。
 
 ## 5. API 与处理流程
 
@@ -97,6 +104,6 @@ npm run test:smoke
 
 ## 8. 部署
 
-GitHub Actions 执行 Node 校验、构建并发布 GHCR 镜像；master 可继续通过受保护 production environment 触发 SSH 部署。`deploy/deploy.sh` 校验镜像 digest、备份 SQLite、等待健康检查并保留上个镜像用于回滚。
+GitHub Actions 执行 Node 校验、构建并发布 GHCR 镜像；master 可继续通过受保护 production environment 触发 SSH 部署。`deploy/deploy.sh` 校验镜像 digest、显式迁移生产 D1、等待健康检查并保留上个镜像用于回滚。发布前保存 D1 Time Travel bookmark 和导出文件；数据库恢复与镜像回滚分别操作。
 
 Next 页面和 `/api` 必须一起代理至容器，使用同一来源。SSE 关闭 proxy buffering；反向代理设置 50 MB 请求上限和长读取超时。详细配置见 [deploy/README.md](../deploy/README.md)。

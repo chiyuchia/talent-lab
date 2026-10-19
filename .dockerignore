@@ -1,4 +1,7 @@
 .git
+**/.dev.vars*
+**/.wrangler
+.db-tools
 node_modules
 .next
 frontend

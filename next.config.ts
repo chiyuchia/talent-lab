@@ -6,7 +6,8 @@ const nextConfig: NextConfig = {
   // Runtime data and local credentials must never be copied into deployment artifacts.
   outputFileTracingExcludes: {
     "/*": ["./backend/**/*", "./frontend/**/*", "./data/**/*", "./.env*", "./**/.env*",
-      "./tests/**/*", "./mock/**/*", "./artifacts/**/*", "./.git/**/*"],
+      "./tests/**/*", "./mock/**/*", "./artifacts/**/*", "./.git/**/*",
+      "./**/.dev.vars*", "./**/.wrangler/**/*"],
   },
   outputFileTracingIncludes: {
     "/api/*": ["node_modules/pdf-parse/dist/**/*", "node_modules/pdf-parse/package.json",

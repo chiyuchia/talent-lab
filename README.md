@@ -1,6 +1,6 @@
 # talent-lab
 
-基于 Next.js App Router 的 AI 简历分析与职位申请工作区。页面和 REST API 由同一个 Node.js 服务提供，使用 TypeScript、React、SQLite，支持本地模拟 AI 和 OpenAI 兼容服务。
+基于 Next.js App Router 的 AI 简历分析与职位申请工作区。页面和 REST API 由同一个 Node.js 服务提供，使用 TypeScript、React、Cloudflare D1，支持本地模拟 AI 和 OpenAI 兼容服务。
 
 ## 功能
 
@@ -13,15 +13,21 @@
 
 ## 本地运行
 
-需要 Node.js 24 LTS。所有命令在仓库根目录执行。
+需要 Node.js 24 LTS。所有命令在仓库根目录执行。已有云端开发配置保存在 `.env`；以下使用 `.env.local` 切换到独立本地 D1 模拟器，保留原配置。
 
 ```bash
 npm ci
-cp .env.example .env
+[ -f .env.local ] || cp .env.example .env.local
+[ -f cloudflare/.dev.vars.development ] || cp cloudflare/.dev.vars.example cloudflare/.dev.vars.development
+npm run d1:dev
+# 保持 gateway 运行，在另一个终端执行:
+node --env-file=.env.local --import tsx scripts/init-db.ts --environment=development
 npm run dev
 ```
 
-打开 http://localhost:3000，以 `.env` 中的 `APP_ACCESS_KEY` 登录。默认 `AI_MODE=mock`，无需外部 API 密钥。SQLite 和上传目录按需自动创建，也可执行 `npm run db:init`。无需 Python、独立 API 进程或跨域配置。
+确认 `.env.local` 的 gateway URL 为 `http://127.0.0.1:8787/query`，token 与 `.dev.vars.development` 一致。打开 http://localhost:3000，以 `.env.local` 中的 `APP_ACCESS_KEY` 登录。默认 `AI_MODE=mock`，无需外部 API 密钥。本地 `d1:dev` 不访问云端业务数据，上传目录按需自动创建。
+
+使用已配置的云端开发库时，移走 `.env.local` 覆盖文件并重启 `npm run dev`，应用读取 `.env` 中的云端 gateway 配置，无需启动本地模拟器。开发与生产的账号绑定、配置和初始化见 [D1 配置](cloudflare/README.md)。
 
 ```bash
 npm run typecheck
@@ -42,7 +48,9 @@ npm start
 | `APP_ACCESS_KEY` | 登录密钥，生产必填 |
 | `SESSION_SECRET` | Cookie 签名密钥，生产必填且至少 32 字符 |
 | `SESSION_COOKIE_SECURE` | HTTPS 部署设为 `true`，本地 HTTP 为 `false` |
-| `DATABASE_PATH` | SQLite 文件，默认 `data/talent-lab.sqlite3` |
+| `APP_ENV` | `development` / `production`；正式构建启动时必须显式填写，与 gateway 环境一致 |
+| `D1_GATEWAY_URL` | 服务端 D1 gateway 的 `/query` HTTPS 地址；开发本机可用 HTTP |
+| `D1_GATEWAY_TOKEN` | 对应 gateway 的独立随机密钥，至少 32 字符，禁止放到浏览器 |
 | `UPLOAD_DIR` | 本地 PDF 目录，默认 `data/uploads` |
 | `RESUME_STORAGE_BACKEND` | `local` (默认) 或 `r2` |
 | `R2_ACCOUNT_ID` | R2 模式必填 |
@@ -71,7 +79,7 @@ JSON 响应为 `{ data: ... }` 或 `{ error: { code, message, details? } }`。�
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/api/health` | 服务与 SQLite 健康检查 |
+| GET | `/api/health` | 服务与 D1 健康检查 |
 | POST | `/api/auth/login`, `/api/auth/logout` | 登录、退出 |
 | GET | `/api/auth/session` | 当前登录态 |
 | POST | `/api/uploads/resumes` | multipart `files`，最多 5 份 PDF，总请求上限 50 MB |
@@ -89,8 +97,15 @@ JSON 响应为 `{ data: ... }` 或 `{ error: { code, message, details? } }`。�
 
 ## 数据迁移与部署
 
-旧数据库表名、主键和 JSON 字段继续兼容。仓库中的旧 `backend/instance/` 运行数据和 `.env` 不会自动删除或导入；迁移前备份，配置新的 `DATABASE_PATH`、`UPLOAD_DIR` 和 `SESSION_SECRET`，切换后重新登录。
+开发环境绑定 `talent-lab-dev`，生产环境绑定 `talent-lab-prod`，使用不同 Worker 和密钥。`APP_ENV` 不一致的请求在执行 SQL 前被拒绝。两边运行同一套幂等迁移，先在开发验证再应用到生产。
 
-当前部署方式为单个 Next.js standalone Docker 容器，页面和 API 使用同一域名。原 Cloudflare Pages 静态部署需要切换到 Node 服务，不能把本项目直接按静态导出部署。详细升级、卷权限、反向代理与回滚步骤见 [deploy/README.md](deploy/README.md)。本次代码迁移不会自动修改线上服务或云端配置。
+旧数据库表名、主键和 JSON 字段继续兼容。现有 SQLite、`.env` 和 uploads 不会自动删除或导入；导出、导入 D1 与备份步骤见 [部署文档](deploy/README.md)。云端数据库初始化显式加载对应配置，目标必须与文件中的 `APP_ENV` 一致:
+
+```bash
+node --env-file=.env --import tsx scripts/init-db.ts --environment=development
+node --env-file=deploy/.env.production --import tsx scripts/init-db.ts --environment=production
+```
+
+当前部署方式为单个 Next.js standalone Docker 容器，页面和 API 使用同一域名。原 Cloudflare Pages 静态部署需要切换到 Node 服务，不能把本项目直接按静态导出部署。详细升级、卷权限、反向代理与回滚步骤见 [deploy/README.md](deploy/README.md)。Worker gateway 单独部署，Next.js 运行方式保持不变。
 
 架构与开发约定见 [docs/development.md](docs/development.md)，界面规范见 [docs/frontend-design-guidelines.md](docs/frontend-design-guidelines.md)。

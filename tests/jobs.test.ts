@@ -1,20 +1,18 @@
 import assert from 'node:assert/strict';
-import { afterEach, beforeEach, test } from 'node:test';
+import { after, beforeEach, test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApplicationEvent, JobOpportunity } from '../src/types/job';
-import { closeDb, get, insert } from '../src/server/db';
+import { get, insert, run } from '../src/server/db';
+import { createTestDatabase } from './helpers/d1';
 import { failure } from '../src/server/http';
 import { handleJobs } from '../src/server/routes/jobs';
 
-let directory: string;
-beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'talent-lab-jobs-'));
-  process.env.DATABASE_PATH = join(directory, 'test.sqlite3');
-  process.env.AI_MODE = 'mock';
-});
-afterEach(() => { closeDb(); rmSync(directory, { recursive: true, force: true }); });
+const directory = mkdtempSync(join(tmpdir(), 'talent-lab-jobs-'));
+const database = await createTestDatabase(directory);
+beforeEach(async () => { await database.reset(); });
+after(async () => { await database.dispose(); rmSync(directory, { recursive: true, force: true }); });
 
 async function call<T = JobOpportunity>(method: string, path = '', payload?: unknown) {
   const request = new Request(`http://localhost/api/jobs${path}`, { method,
@@ -86,8 +84,8 @@ test('rejects invalid fields without creating partial jobs or timeline events', 
     assert.equal(response.status, 400, JSON.stringify(fields));
     assert.equal(response.error?.code, 'VALIDATION_ERROR');
   }
-  assert.equal(get('SELECT COUNT(*) AS count FROM job_description')?.count, 0);
-  assert.equal(get('SELECT COUNT(*) AS count FROM application_event')?.count, 0);
+  assert.equal((await get('SELECT COUNT(*) AS count FROM job_description'))?.count, 0);
+  assert.equal((await get('SELECT COUNT(*) AS count FROM application_event'))?.count, 0);
 });
 
 test('invalid manual events leave the current status and timeline unchanged', async () => {
@@ -101,14 +99,14 @@ test('invalid manual events leave the current status and timeline unchanged', as
 });
 
 test('deletes dependent scores and timeline while retaining the submitted resume', async () => {
-  const candidateId = insert('candidate', { upload_batch_id: 'batch', original_filename: 'resume.pdf', pdf_path: 'resume.pdf' });
+  const candidateId = await insert('candidate', { upload_batch_id: 'batch', original_filename: 'resume.pdf', pdf_path: 'resume.pdf' });
   const { data: job } = await call('POST', '', { ...draft, submitted_resume_id: candidateId });
-  insert('score_result', { candidate_id: candidateId, job_id: job.id, total_score: 80, skill_score: 80,
+  await insert('score_result', { candidate_id: candidateId, job_id: job.id, total_score: 80, skill_score: 80,
     experience_score: 80, education_score: 80, ai_comment: 'Match', details: {} });
   assert.equal((await call('DELETE', `/${job.id}`)).status, 200);
-  assert.equal(get('SELECT COUNT(*) AS count FROM score_result')?.count, 0);
-  assert.equal(get('SELECT COUNT(*) AS count FROM application_event')?.count, 0);
-  assert.ok(get('SELECT id FROM candidate WHERE id = ?', candidateId));
+  assert.equal((await get('SELECT COUNT(*) AS count FROM score_result'))?.count, 0);
+  assert.equal((await get('SELECT COUNT(*) AS count FROM application_event'))?.count, 0);
+  assert.ok(await get('SELECT id FROM candidate WHERE id = ?', candidateId));
   assert.equal((await call('GET', `/${job.id}`)).status, 404);
 });
 
@@ -131,4 +129,47 @@ test('normalizes timezone offsets and returns explicit unsupported-method respon
   assert.equal((await call('GET', '/parse')).status, 405);
   assert.equal((await call('PUT', `/${job.id}`)).status, 405);
   assert.equal((await call('DELETE', `/${job.id}/events`)).status, 405);
+});
+
+test('D1 batches roll back job creation and status changes when the timeline insert fails', async () => {
+  const { data: job } = await call('POST', '', draft);
+  await run(`CREATE TRIGGER reject_timeline BEFORE INSERT ON application_event
+    BEGIN SELECT RAISE(ABORT, 'timeline unavailable'); END`);
+  try {
+    assert.equal((await call('POST', '', { ...draft, title: 'Uncommitted job' })).status, 500);
+    assert.equal((await call('PATCH', `/${job.id}`, { application_status: 'applied' })).status, 500);
+    assert.equal((await call('POST', `/${job.id}/events`, { type: 'interview', status: 'interview' })).status, 500);
+    assert.equal((await get('SELECT COUNT(*) AS count FROM job_description'))?.count, 1);
+    assert.equal((await call('GET', `/${job.id}`)).data.application_status, 'saved');
+    assert.equal((await call<{ items: ApplicationEvent[] }>('GET', `/${job.id}/events`)).data.items.length, 1);
+  } finally {
+    await run('DROP TRIGGER reject_timeline');
+  }
+});
+
+test('concurrent patches retain independent changes and create a single status event', async () => {
+  const { data: job } = await call('POST', '', draft);
+  const results = await Promise.all([
+    call('PATCH', `/${job.id}`, { application_status: 'applied' }),
+    call('PATCH', `/${job.id}`, { application_status: 'applied' }),
+    call('PATCH', `/${job.id}`, { is_favorite: true }),
+  ]);
+  for (const result of results) assert.equal(result.status, 200);
+  const current = await call('GET', `/${job.id}`);
+  assert.equal(current.data.application_status, 'applied');
+  assert.equal(current.data.is_favorite, true);
+  const events = await call<{ items: ApplicationEvent[] }>('GET', `/${job.id}/events`);
+  assert.deepEqual(events.data.items.map((event) => event.status), ['applied', 'saved']);
+});
+
+test('search accepts long Unicode terms and treats wildcard characters as literal text', async () => {
+  const query = '面向全球的人工智能招聘与候选人分析平台工程师';
+  assert.ok(Buffer.byteLength(query) > 50);
+  const { data: job } = await call('POST', '', { ...draft, title: `${query} 100%_coverage` });
+  await call('POST', '', { ...draft, title: 'Other engineer' });
+  for (const term of [query, '100%_']) {
+    const result = await call<{ items: JobOpportunity[] }>('GET', `?q=${encodeURIComponent(term)}`);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data.items.map(item => item.id), [job.id]);
+  }
 });

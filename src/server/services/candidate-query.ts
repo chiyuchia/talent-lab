@@ -1,5 +1,5 @@
 import { all } from "../db";
-import { candidateDetail, candidateSummary } from "../candidates";
+import { candidateSummaryQuery, profileFromRow, serializeCandidateSummary } from "../candidates";
 import type { Row } from "../records";
 
 function flatten(value: unknown): string[] {
@@ -8,18 +8,21 @@ function flatten(value: unknown): string[] {
   return [String(value)];
 }
 
-export function listCandidates(params: URLSearchParams) {
+export async function listCandidates(params: URLSearchParams) {
   const terms = (params.get("q") || "").toLowerCase().split(/[\s,，]+/).filter(Boolean);
   const skills = [...params.getAll("skill"), ...params.getAll("skills")]
     .flatMap(value => value.toLowerCase().split(/[,，]/)).map(value => value.trim()).filter(Boolean);
   const status = (params.get("status") || "").trim();
-  const ids = status ? all<Row>("SELECT id FROM candidate WHERE status = ?", status) : all<Row>("SELECT id FROM candidate");
-  let items = ids.map(row => candidateSummary(row.id));
-  if (terms.length) items = items.filter(item => {
-    const detail = candidateDetail(item.id);
-    const haystack = flatten([detail.original_filename, detail.raw_text, detail.profile]).join("\n").toLowerCase();
-    return terms.every(term => haystack.includes(term));
+  const rows = await all<Row>(`${candidateSummaryQuery}${status ? " WHERE c.status = ?" : ""}`, ...(status ? [status] : []));
+  const candidates = rows.map(row => {
+    const profile = profileFromRow(row);
+    if (terms.length) {
+      const haystack = flatten([row.original_filename, row.raw_text, profile]).join("\n").toLowerCase();
+      if (!terms.every(term => haystack.includes(term))) return null;
+    }
+    return serializeCandidateSummary(row, profile);
   });
+  let items = candidates.filter(item => item !== null);
   if (skills.length) items = items.filter(item => skills.every(skill => item.skills.some(value => value.toLowerCase().includes(skill))));
   const sort = params.get("sort") || "-uploaded_at", reverse = sort.startsWith("-") ? -1 : 1;
   const field = sort.replace(/^-/, "");

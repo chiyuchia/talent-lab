@@ -195,3 +195,9 @@ artifacts/**/*.webp
 # Unified Next.js runtime
 /data/
 !.env.example
+
+# Cloudflare local runtime and secrets
+.wrangler/
+.dev.vars*
+!cloudflare/.dev.vars.example
+.db-tools/

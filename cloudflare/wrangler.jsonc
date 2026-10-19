@@ -1,0 +1,31 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "talent-lab-db-unconfigured",
+  "account_id": "a77b414b4c3d24f428ad84c06af2db80",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "env": {
+    "development": {
+      "name": "talent-lab-db-dev",
+      "workers_dev": true,
+      "vars": { "APP_ENV": "development" },
+      "d1_databases": [{
+        "binding": "DB",
+        "database_name": "talent-lab-dev",
+        "database_id": "9913870e-dbba-4ee6-b237-775e8de57701"
+      }]
+    },
+    "production": {
+      "name": "talent-lab-db-prod",
+      "workers_dev": true,
+      "vars": { "APP_ENV": "production" },
+      "d1_databases": [{
+        "binding": "DB",
+        "database_name": "talent-lab-prod",
+        "database_id": "61187bca-ad3e-4c72-a3c1-9c16af7ab6ed"
+      }]
+    }
+  }
+}

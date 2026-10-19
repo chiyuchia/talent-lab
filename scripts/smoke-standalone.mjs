@@ -1,26 +1,31 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
+import { createTestDatabase } from '../tests/helpers/d1.ts';
 
 // Run outside the checkout so missing runtime dependencies cannot resolve from root node_modules.
 const directory = await mkdtemp(join(tmpdir(), 'talent-lab-standalone-'));
 const application = join(directory, 'app');
 let child;
+let database;
+let env;
+let base;
 let logs = '';
 let cookie = '';
-const portServer = createServer();
-await new Promise(resolve => portServer.listen(0, '127.0.0.1', resolve));
-const port = portServer.address().port;
-await new Promise(resolve => portServer.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const env = { ...process.env, NODE_ENV: 'production', PORT: String(port), HOSTNAME: '127.0.0.1',
-  DATABASE_PATH: join(directory, 'data.sqlite3'), UPLOAD_DIR: join(directory, 'uploads'),
-  APP_ACCESS_KEY: 'smoke-access-key', SESSION_SECRET: 'isolated-smoke-session-secret-at-least-32-characters',
-  SESSION_COOKIE_SECURE: 'false', AI_MODE: 'mock', RESUME_STORAGE_BACKEND: 'local', NEXT_TELEMETRY_DISABLED: '1' };
+
+async function initializeDatabase() {
+  const migration = spawn(process.execPath, ['.db-tools/init-db.mjs', '--environment=development'], {
+    cwd: application, env, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  migration.stdout.on('data', chunk => { logs += chunk; });
+  migration.stderr.on('data', chunk => { logs += chunk; });
+  const [code] = await once(migration, 'exit');
+  assert.equal(code, 0, `Standalone D1 migration failed: ${logs}`);
+}
 
 async function start() {
   child = spawn(process.execPath, ['server.js'], { cwd: application, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -60,9 +65,23 @@ function pdf() {
 }
 
 try {
+  assert.deepEqual((await readdir('.next/standalone')).filter(name => /^\.env(?:\.|$)/.test(name)), [],
+    'Standalone output must not contain local environment files');
+  database = await createTestDatabase(directory, { initialize: false });
+  const portServer = createServer();
+  await new Promise(resolve => portServer.listen(0, '127.0.0.1', resolve));
+  const port = portServer.address().port;
+  await new Promise(resolve => portServer.close(resolve));
+  base = `http://127.0.0.1:${port}`;
+  env = { ...process.env, NODE_ENV: 'production', APP_ENV: 'development', PORT: String(port), HOSTNAME: '127.0.0.1',
+    D1_GATEWAY_URL: database.url, D1_GATEWAY_TOKEN: database.token, UPLOAD_DIR: join(directory, 'uploads'),
+    APP_ACCESS_KEY: 'smoke-access-key', SESSION_SECRET: 'isolated-smoke-session-secret-at-least-32-characters',
+    SESSION_COOKIE_SECURE: 'false', AI_MODE: 'mock', RESUME_STORAGE_BACKEND: 'local', NEXT_TELEMETRY_DISABLED: '1' };
   await cp(resolve('.next/standalone'), application, { recursive: true, verbatimSymlinks: true });
   await cp(resolve('.next/static'), join(application, '.next/static'), { recursive: true });
   await cp(resolve('public'), join(application, 'public'), { recursive: true });
+  await cp(resolve('.db-tools'), join(application, '.db-tools'), { recursive: true });
+  await initializeDatabase();
   await start();
   assert.equal((await fetch(`${base}/api/candidates`)).status, 401);
   const page = await fetch(`${base}/login`);
@@ -94,11 +113,12 @@ try {
   await start();
   assert.equal((await api(`candidates/${id}`)).data.parse_status, 'completed');
   assert.equal((await api('scores')).data.items.length, 1);
-  console.log('Standalone smoke passed: static assets, auth, PDF upload, SSE, profile, scoring and restart persistence.');
+  console.log('Standalone smoke passed: bundled D1 migration, static assets, auth, PDF upload, SSE, profile, scoring and restart persistence.');
 } catch (error) {
   console.error(logs);
   throw error;
 } finally {
   await stop();
+  await database?.dispose();
   await rm(directory, { recursive: true, force: true });
 }

@@ -16,17 +16,17 @@ function emit(batch: Batch, event: string, data: unknown) {
   for (const subscriber of batch.subscribers) subscriber(frame);
 }
 async function processCandidate(batch: Batch, uploadId: string, candidate: CandidateRow) {
-  const summary = (event: string) => emit(batch, event, { upload_id: uploadId, candidate: candidateSummary(candidate.id) });
-  const detail = (event: string) => emit(batch, event, { upload_id: uploadId, candidate: candidateDetail(candidate.id) });
-  summary("uploaded");
-  if (candidate.parse_status === "completed") { detail("completed"); return; }
+  const summary = async (event: string) => emit(batch, event, { upload_id: uploadId, candidate: await candidateSummary(candidate.id) });
+  const detail = async (event: string) => emit(batch, event, { upload_id: uploadId, candidate: await candidateDetail(candidate.id) });
+  await summary("uploaded");
+  if (candidate.parse_status === "completed") { await detail("completed"); return; }
   try {
-    update("candidate", candidate.id, { parse_status: "parsing", error_message: null });
-    summary("parsing");
+    await update("candidate", candidate.id, { parse_status: "parsing", error_message: null });
+    await summary("parsing");
     const text = await extractPdfText(await makeResumeStorage(candidate.storage_backend).read(candidate.pdf_path));
     if (!text) throw new Error("未能从 PDF 中提取文本, 扫描版 PDF 暂不支持 OCR。");
-    update("candidate", candidate.id, { raw_text: text, parse_status: "extracting" });
-    summary("extracting");
+    await update("candidate", candidate.id, { raw_text: text, parse_status: "extracting" });
+    await summary("extracting");
     let json = "";
     for await (const chunk of extractProfileStream(text)) {
       json += chunk;
@@ -34,18 +34,18 @@ async function processCandidate(batch: Batch, uploadId: string, candidate: Candi
     }
     let payload;
     try { payload = extractJson(json); } catch { payload = await extractProfile(text); }
-    upsertProfile(candidate.id, payload);
-    update("candidate", candidate.id, { parse_status: "completed", error_message: null });
-    detail("partial_result"); detail("completed");
+    await upsertProfile(candidate.id, payload);
+    await update("candidate", candidate.id, { parse_status: "completed", error_message: null });
+    await detail("partial_result"); await detail("completed");
   } catch (error) {
     const message = error instanceof Error ? error.message : "简历解析失败。";
-    update("candidate", candidate.id, { parse_status: "failed", error_message: message });
-    emit(batch, "error", { upload_id: uploadId, candidate: candidateSummary(candidate.id), message });
+    await update("candidate", candidate.id, { parse_status: "failed", error_message: message });
+    emit(batch, "error", { upload_id: uploadId, candidate: await candidateSummary(candidate.id), message });
   }
 }
 async function processBatch(uploadId: string, batch: Batch) {
   try {
-    const candidates = all<CandidateRow>("SELECT id, pdf_path, storage_backend, parse_status FROM candidate WHERE upload_batch_id = ? ORDER BY id", uploadId);
+    const candidates = await all<CandidateRow>("SELECT id, pdf_path, storage_backend, parse_status FROM candidate WHERE upload_batch_id = ? ORDER BY id", uploadId);
     if (!candidates.length) emit(batch, "error", { upload_id: uploadId, message: "上传批次不存在。" });
     for (const candidate of candidates) await processCandidate(batch, uploadId, candidate);
   } catch (error) {
